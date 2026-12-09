@@ -21,13 +21,24 @@ For complete Windows tester steps, PowerShell verification, AI client setup (pos
 
 ## macOS Primary Usage (No Hooks / No Accessibility Permissions)
 
-### 1. Build the Native Binaries (One-Time Setup)
+### 1. Download the Portable ZIP or Build from Source
+
+For an **Apple Silicon Mac running macOS 14 or later**, download **`quiz-timer-macos-arm64.zip`** under **Assets** on [GitHub Releases](https://github.com/I0-OVI/Revision-Timer/releases). Extract the ZIP and open Terminal in the extracted folder. The app and command-line binaries are already built. The controller, hooks, and MCP server use Python 3.9 or later.
+
+```bash
+open -g "bin/Quiz Timer.app"
+python3 hooks/timer_control.py --duration 20
+```
+
+The downloaded app is ad-hoc signed and has no Apple notarization. If macOS blocks it, you can build the app from a local checkout with the command below. See [Apple's app verification guidance](https://support.apple.com/en-gb/102445).
+
+To build from source on Apple Silicon with the Xcode Command Line Tools installed, run this from a checkout.
 
 ```bash
 bash scripts/build.sh
 ```
 
-Build outputs: `bin/Quiz Timer.app` (local `LSUIElement` desktop receiver with no Dock icon), `bin/quiz-timer` (headless testing and CLI binary), and `bin/quiz-timer-observer` (for the optional compatibility path). The build does not modify global settings and prefers `/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` (falling back to `MacOSX.sdk`) with `-target arm64-apple-macosx14.0`.
+Both paths provide `bin/Quiz Timer.app` (desktop receiver with no Dock icon), `bin/quiz-timer` (headless CLI), and `bin/quiz-timer-observer` (optional Accessibility observer). To build, test, and package the local checkout, run `bash scripts/package_macos.sh`. It writes `dist/quiz-timer-macos-arm64.zip`.
 
 ### 2. Desktop Receiver (One-Time Open for Sandboxed Hosts) and Fixed-Delay Countdown
 
@@ -79,7 +90,7 @@ Key behaviors:
 # 3) Standalone 5-second immediate visual demo
 bash scripts/demo.sh
 
-# 4) Run full build + SwiftCoreTests + SwiftObserverTests + all Python regression tests
+# 4) From a source checkout, run the build and Swift and Python regression tests
 bash scripts/run_tests.sh
 ```
 
@@ -100,6 +111,6 @@ bash scripts/run_tests.sh
 ## Scope and Limitations
 
 - Does not modify global settings, write to `.agents`/`.codex` or `~/.gemini/`, install or trust active hooks, or transmit/log chat content.
-- Supports macOS (Swift / AppKit) and Windows 10/11 x64 (.NET 10 LTS WinForms, unsigned portable ZIP).
+- Supports macOS 14 or later on Apple Silicon and Windows 10/11 x64. Both are available as portable ZIPs.
 - Windows CI runs non-visual C# unit tests and `--headless` CLI/Python smoke tests; visual HUD checks on a real Windows desktop remain a manual tester step (see [docs/WINDOWS.md](docs/WINDOWS.md)).
 - Countdown only—never auto-submits answers. If an active `gui.lock` holder stops responding, the controller reports `instance_unresponsive` and never guesses or kills PIDs.
