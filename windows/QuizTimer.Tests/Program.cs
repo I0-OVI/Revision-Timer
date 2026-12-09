@@ -736,12 +736,12 @@ internal static class Program
             try
             {
                 using var dummySpawner = new InProcessHostSpawner();
+                // This responder uses the same file IPC as the desktop host, so
+                // exercise the production deadlines for acknowledgment and visibility.
                 var guiClient = new TimerControllerClient(
                     ipc,
                     dummySpawner,
-                    headless: false,
-                    ackTimeout: TimeSpan.FromMilliseconds(500),
-                    visibilityCommitTimeout: TimeSpan.FromMilliseconds(220));
+                    headless: false);
 
                 // 1. Definitive not_visible MUST return ok=false (status=hud_not_visible)
                 Volatile.Write(ref mode, "not_visible");
@@ -756,7 +756,7 @@ internal static class Program
 
                 // 3. Delayed --schedule MUST succeed while HUD is intentionally hidden (hud_visible=false, visibility_state=hidden)
                 ControllerResult rSched = guiClient.Schedule(30, 5, "Delayed");
-                Check(rSched.Ok && rSched.Status == "scheduled", $"scheduled succeeds without requiring HUD visibility yet (got ok={rSched.Ok}, status={rSched.Status})");
+                Check(rSched.Ok && rSched.Status == "scheduled", $"scheduled succeeds without requiring HUD visibility yet (got ok={rSched.Ok}, status={rSched.Status}, error={rSched.Error})");
                 Check(rSched.Response is not null && !rSched.Response.HudVisible && rSched.Response.VisibilityState == "hidden", "scheduled reports hidden HUD honestly");
 
                 // 4. pending -> visible transition within wait window succeeds truthfully
