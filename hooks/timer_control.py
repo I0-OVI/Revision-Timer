@@ -1,29 +1,39 @@
 #!/usr/bin/env python3
-"""Safe local controller for the native macOS quiz-timer floating HUD.
+"""Safe local controller for the native quiz-timer floating HUD (macOS / Windows).
 
 Pure private file IPC design (zero sockets, zero /bin/ps, zero PID killing):
-- Validates a user-private runtime directory (regular dir, owned by current UID, mode 0700;
-  rejects existing directories with loose permissions or symlinks).
-- Serializes concurrent callers via flock(control.lock).
+- Validates a user-private runtime directory (on macOS/POSIX: regular dir, owned by current UID,
+  mode 0700; on Windows: %LOCALAPPDATA%\\QuizTimer\\runtime, rejecting symlinks/reparse points).
+- Serializes concurrent callers via flock(control.lock) on POSIX or Win32 LockFileEx on Windows.
 - Enforces strict (session_id, turn_id) idempotency via bounded seen_turns.json.
 - Coordinates with the single running GUI instance via atomic command.json / status.json
-  and kernel-enforced flock(gui.lock).
+  and kernel-enforced gui.lock.
 - Handles exit-boundary restarts cleanly without guessing or killing PIDs; if an active
   lock holder is unresponsive, reports `instance_unresponsive` without killing any process.
 """
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+IS_WINDOWS = sys.platform == "win32"
+if IS_WINDOWS:
+    import ctypes
+    import msvcrt
+
+    fcntl = None  # type: ignore[assignment]
+else:
+    import fcntl
 
 MIN_DURATION_SECONDS = 1
 MAX_DURATION_SECONDS = 10_800
@@ -37,12 +47,124 @@ MAX_IPC_JSON_BYTES = 16_384
 MAX_SEEN_TURNS_BYTES = 128 * 1024  # Bounded headroom for MAX_SEEN_TURNS (500 entries ~= 49 KiB)
 DEFAULT_PENDING_TTL_SECONDS = 45.0
 
+if IS_WINDOWS:
+    _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+    _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+    _ERROR_LOCK_VIOLATION = 33
+    _ERROR_IO_PENDING = 997
+
+    class _OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", ctypes.c_uint32),
+            ("OffsetHigh", ctypes.c_uint32),
+            ("hEvent", ctypes.c_void_p),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.LockFileEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_OVERLAPPED),
+    ]
+    _kernel32.LockFileEx.restype = ctypes.c_int
+    _kernel32.UnlockFileEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_OVERLAPPED),
+    ]
+    _kernel32.UnlockFileEx.restype = ctypes.c_int
+
+
+def _lock_file_exclusive(fd: int, non_blocking: bool = False) -> bool:
+    """Acquires an exclusive kernel file lock. Returns False only on non-blocking contention."""
+    if IS_WINDOWS:
+        handle = msvcrt.get_osfhandle(fd)
+        ov = _OVERLAPPED()
+        flags = _LOCKFILE_EXCLUSIVE_LOCK | (_LOCKFILE_FAIL_IMMEDIATELY if non_blocking else 0)
+        ok = _kernel32.LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(ov))
+        if ok:
+            return True
+        err = ctypes.get_last_error()
+        if non_blocking and err in (_ERROR_LOCK_VIOLATION, _ERROR_IO_PENDING):
+            return False
+        raise OSError(err, f"LockFileEx failed (win32_error={err})")
+
+    mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
+    try:
+        fcntl.flock(fd, mode)
+        return True
+    except BlockingIOError:
+        if non_blocking:
+            return False
+        raise
+
+
+def _unlock_file(fd: int) -> None:
+    if IS_WINDOWS:
+        handle = msvcrt.get_osfhandle(fd)
+        ov = _OVERLAPPED()
+        _kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(ov))
+        return
+    fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _is_windows_reparse_point(path: Path) -> bool:
+    try:
+        st = os.lstat(str(path))
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse_flag) or os.path.islink(str(path))
+
+
+def _is_executable_binary(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if IS_WINDOWS:
+        return True
+    return os.access(path, os.X_OK)
+
+
+def _missing_binary_hint(resolved_binary: Path) -> str:
+    if IS_WINDOWS:
+        return (
+            f"Compiled Windows binary missing at {resolved_binary}; extract quiz-timer.exe into "
+            f"bin\\quiz-timer.exe, set QUIZ_TIMER_BIN, or build via scripts\\build_windows.ps1"
+        )
+    return f"Compiled binary missing at {resolved_binary}; run bash scripts/build.sh"
+
 
 def default_binary_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "bin" / "quiz-timer"
+    project_root = Path(__file__).resolve().parent.parent
+    if IS_WINDOWS:
+        env_bin = os.environ.get("QUIZ_TIMER_BIN", "").strip()
+        if env_bin:
+            return Path(env_bin)
+        candidates = [
+            project_root / "bin" / "quiz-timer.exe",
+            project_root / "dist" / "win-x64" / "quiz-timer.exe",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        on_path = shutil.which("quiz-timer.exe")
+        if on_path:
+            return Path(on_path)
+        return candidates[0]
+    return project_root / "bin" / "quiz-timer"
 
 
-def default_app_bundle_path() -> Path:
+def default_app_bundle_path() -> Optional[Path]:
+    if IS_WINDOWS:
+        return None
     return Path(__file__).resolve().parent.parent / "bin" / "Quiz Timer.app"
 
 
@@ -51,6 +173,11 @@ def _app_bundle_executable(app_bundle: Path) -> Path:
 
 
 def canonical_runtime_dir() -> Path:
+    if IS_WINDOWS:
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "QuizTimer" / "runtime"
+        return Path(tempfile.gettempdir()) / "QuizTimer" / "runtime"
     return Path(f"/tmp/quiz-timer-{os.getuid()}")
 
 
@@ -131,12 +258,25 @@ def make_scoped_dedupe_key(namespace: str, *parts: object) -> Optional[str]:
 
 
 def ensure_secure_runtime_dir(runtime_dir: Path) -> Path:
-    """Creates (if absent) or validates a strictly private 0700 runtime directory.
+    """Creates (if absent) or validates a strictly private runtime directory.
 
-    Rejects symlinks, non-directories, directories owned by another user, and any
-    pre-existing directory with group/other permission bits set (`mode & 0o077 != 0`).
+    - On POSIX/macOS: rejects symlinks, non-directories, directories owned by another user,
+      and any pre-existing directory with group/other permission bits set (`mode & 0o077 != 0`).
+    - On Windows: rejects symlinks/junctions (reparse points) and non-directories.
     """
     path_str = str(runtime_dir)
+    if IS_WINDOWS:
+        try:
+            st = os.lstat(path_str)
+        except FileNotFoundError:
+            runtime_dir.mkdir(parents=True, exist_ok=True)
+            st = os.lstat(path_str)
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"Runtime path is not a regular directory: {path_str}")
+        if _is_windows_reparse_point(runtime_dir):
+            raise RuntimeError(f"Runtime path must not be a symlink or junction: {path_str}")
+        return runtime_dir
+
     try:
         st = os.lstat(path_str)
     except FileNotFoundError:
@@ -158,6 +298,11 @@ def ensure_secure_runtime_dir(runtime_dir: Path) -> Path:
 
 
 def _open_no_follow(path: Path, flags: int, mode: int = 0o600) -> int:
+    if IS_WINDOWS:
+        if path.exists() and _is_windows_reparse_point(path):
+            raise OSError(f"Refusing to open symlink or reparse point: {path}")
+        win_flags = flags | getattr(os, "O_BINARY", 0)
+        return os.open(str(path), win_flags, mode)
     return os.open(str(path), flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
 
 
@@ -182,34 +327,64 @@ def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
             pass
         raise
     os.close(fd)
-    os.replace(tmp_path, path)
+    if IS_WINDOWS:
+        last_exc: Optional[Exception] = None
+        for attempt in range(12):
+            try:
+                os.replace(tmp_path, path)
+                last_exc = None
+                break
+            except (PermissionError, OSError) as exc:
+                last_exc = exc
+                if attempt < 11:
+                    time.sleep(0.008)
+        if last_exc is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise last_exc
+    else:
+        os.replace(tmp_path, path)
 
 
 def _read_json_file(
     path: Path,
     max_bytes: int = MAX_IPC_JSON_BYTES,
 ) -> Optional[Dict[str, Any]]:
-    try:
-        fd = _open_no_follow(path, os.O_RDONLY)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-            os.close(fd)
-            return None
-        if st.st_size <= 0 or st.st_size > max_bytes:
-            os.close(fd)
-            return None
-        with os.fdopen(fd, "r", encoding="utf-8") as f:
-            parsed = json.load(f)
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
+    attempts = 4 if IS_WINDOWS else 1
+    for attempt in range(attempts):
         try:
-            os.close(fd)
+            fd = _open_no_follow(path, os.O_RDONLY)
         except OSError:
-            pass
-        return None
+            if IS_WINDOWS and attempt < attempts - 1 and path.exists():
+                time.sleep(0.005)
+                continue
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                return None
+            if not IS_WINDOWS and st.st_uid != os.getuid():
+                os.close(fd)
+                return None
+            if st.st_size <= 0 or st.st_size > max_bytes:
+                os.close(fd)
+                return None
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                parsed = json.load(f)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if IS_WINDOWS and attempt < attempts - 1:
+                time.sleep(0.005)
+                continue
+            return None
+    return None
 
 
 def _load_seen_turns(seen_path: Path) -> List[Dict[str, Any]]:
@@ -237,14 +412,31 @@ def is_gui_lock_held(gui_lock_path: Path) -> bool:
     except OSError:
         return False
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not _lock_file_exclusive(fd, non_blocking=True):
             return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        _unlock_file(fd)
+        return False
+    except OSError:
         return False
     finally:
         os.close(fd)
+
+
+def _spawn_detached_timer(argv: List[str]) -> subprocess.Popen:
+    kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "shell": False,
+    }
+    if IS_WINDOWS:
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        kwargs["creationflags"] = create_no_window | new_group
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(argv, **kwargs)
 
 
 def _next_sequence(command_path: Path, status_path: Path) -> int:
@@ -283,7 +475,7 @@ def _is_window_server_failure(st: Optional[Dict[str, Any]], use_headless: bool) 
 def _wait_for_visibility_commit(
     status_path: Path,
     expected_seq: int,
-    timeout_seconds: float = 0.35,
+    timeout_seconds: float = 0.9 if IS_WINDOWS else 0.35,
 ) -> Optional[Dict[str, Any]]:
     deadline = time.monotonic() + timeout_seconds
     latest = _read_json_file(status_path)
@@ -295,6 +487,61 @@ def _wait_for_visibility_commit(
                 return st
         time.sleep(0.015)
     return latest
+
+
+def _gui_visibility_failure_result(
+    st: Optional[Dict[str, Any]],
+    use_headless: bool,
+    returncode: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Returns a failure dict if a non-headless immediate start reported visibility fields
+    but could NOT confirm the floating HUD visible on screen.
+
+    Legacy binaries that omit `visibility_state` and `hud_visible` remain compatible.
+    """
+    if use_headless or not isinstance(st, dict):
+        return None
+    vis_state = st.get("visibility_state")
+    hud_visible = st.get("hud_visible")
+    state = st.get("state")
+
+    if state == "running" and vis_state is not None:
+        if vis_state == "pending":
+            res: Dict[str, Any] = {
+                "ok": False,
+                "status": "hud_visibility_unconfirmed",
+                "error": _extract_status_error(st)
+                or "Floating HUD visibility remained pending and could not be confirmed within timeout",
+                "response": st,
+            }
+            if returncode is not None:
+                res["returncode"] = returncode
+            return res
+        if vis_state != "visible" or hud_visible is not True:
+            res = {
+                "ok": False,
+                "status": "hud_not_visible",
+                "error": _extract_status_error(st)
+                or f"Floating HUD could not be confirmed visible (visibility_state={vis_state})",
+                "response": st,
+            }
+            if returncode is not None:
+                res["returncode"] = returncode
+            return res
+    elif state == "finished":
+        vis = st.get("visibility")
+        if isinstance(vis, dict) and vis.get("ever_confirmed_visible") is False:
+            res = {
+                "ok": False,
+                "status": "hud_not_visible",
+                "error": _extract_status_error(st)
+                or "Timer finished without confirming the floating HUD visible on screen",
+                "response": st,
+            }
+            if returncode is not None:
+                res["returncode"] = returncode
+            return res
+    return None
 
 
 def _launch_app_bundle_via_launch_services(
@@ -433,6 +680,9 @@ def _start_timer_locked(
                                 or "WindowServer graphical session unavailable",
                                 "response": st,
                             }
+                    vis_fail = _gui_visibility_failure_result(st, use_headless)
+                    if vis_fail is not None:
+                        return vis_fail
                     record_seen()
                     status_word = "replaced" if was_active_or_scheduled else "started"
                     return {"ok": True, "status": status_word, "response": st}
@@ -506,6 +756,9 @@ def _start_timer_locked(
                         or "WindowServer graphical session unavailable",
                         "response": latest_st,
                     }
+            vis_fail = _gui_visibility_failure_result(latest_st, use_headless=False)
+            if vis_fail is not None:
+                return vis_fail
             record_seen()
             status_word = "restarted" if was_running_before else "started"
             return {"ok": True, "status": status_word, "response": latest_st}
@@ -517,7 +770,7 @@ def _start_timer_locked(
             "app_bundle": str(app_bundle_path),
         }
 
-    # Headless (or explicit custom binary_path) direct spawn
+    # Headless, Windows native EXE, or explicit custom binary_path direct spawn
     argv = [
         str(resolved_binary),
         "--runtime-dir",
@@ -527,21 +780,13 @@ def _start_timer_locked(
     if use_headless:
         argv.append("--headless")
 
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-        shell=False,
-    )
+    proc = _spawn_detached_timer(argv)
 
     latest_st = _wait_for_cold_launch_ack(
         status_path=status_path,
         gui_lock_path=gui_lock_path,
         next_seq=next_seq,
-        timeout_seconds=2.0,
+        timeout_seconds=4.0 if IS_WINDOWS else 2.0,
         proc=proc,
     )
 
@@ -570,6 +815,9 @@ def _start_timer_locked(
                     "returncode": proc.poll(),
                     "response": latest_st,
                 }
+        vis_fail = _gui_visibility_failure_result(latest_st, use_headless, returncode=proc.poll())
+        if vis_fail is not None:
+            return vis_fail
         record_seen()
         status_word = "restarted" if was_running_before else "started"
         return {"ok": True, "status": status_word, "response": latest_st}
@@ -719,7 +967,7 @@ def _schedule_timer_locked(
             "app_bundle": str(app_bundle_path),
         }
 
-    # Headless (or explicit custom binary_path) direct spawn
+    # Headless, Windows native EXE, or explicit custom binary_path direct spawn
     argv = [
         str(resolved_binary),
         "--runtime-dir",
@@ -729,21 +977,13 @@ def _schedule_timer_locked(
     if use_headless:
         argv.append("--headless")
 
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-        shell=False,
-    )
+    proc = _spawn_detached_timer(argv)
 
     latest_st = _wait_for_cold_launch_ack(
         status_path=status_path,
         gui_lock_path=gui_lock_path,
         next_seq=next_seq,
-        timeout_seconds=2.0,
+        timeout_seconds=4.0 if IS_WINDOWS else 2.0,
         proc=proc,
     )
 
@@ -808,12 +1048,12 @@ def schedule_timer(
     )
     resolved_binary = binary_path if binary_path is not None else default_binary_path()
     app_bundle = None if (use_headless or binary_path is not None) else default_app_bundle_path()
-    if use_headless or binary_path is not None:
-        if not resolved_binary.is_file() or not os.access(resolved_binary, os.X_OK):
+    if use_headless or binary_path is not None or app_bundle is None:
+        if not _is_executable_binary(resolved_binary):
             return {
                 "ok": False,
                 "status": "binary_missing",
-                "error": f"Compiled binary missing at {resolved_binary}; run bash scripts/build.sh",
+                "error": _missing_binary_hint(resolved_binary),
                 "binary": str(resolved_binary),
             }
 
@@ -823,7 +1063,7 @@ def schedule_timer(
     control_lock_path = resolved_runtime / "control.lock"
     lock_fd = _open_no_follow(control_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _lock_file_exclusive(lock_fd)
         return _schedule_timer_locked(
             duration_seconds=duration_seconds,
             delay_seconds=delay_seconds,
@@ -837,7 +1077,7 @@ def schedule_timer(
         )
     finally:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            _unlock_file(lock_fd)
         finally:
             os.close(lock_fd)
 
@@ -863,12 +1103,12 @@ def start_timer(
     )
     resolved_binary = binary_path if binary_path is not None else default_binary_path()
     app_bundle = None if (use_headless or binary_path is not None) else default_app_bundle_path()
-    if use_headless or binary_path is not None:
-        if not resolved_binary.is_file() or not os.access(resolved_binary, os.X_OK):
+    if use_headless or binary_path is not None or app_bundle is None:
+        if not _is_executable_binary(resolved_binary):
             return {
                 "ok": False,
                 "status": "binary_missing",
-                "error": f"Compiled binary missing at {resolved_binary}; run bash scripts/build.sh",
+                "error": _missing_binary_hint(resolved_binary),
                 "binary": str(resolved_binary),
             }
 
@@ -878,7 +1118,7 @@ def start_timer(
     control_lock_path = resolved_runtime / "control.lock"
     lock_fd = _open_no_follow(control_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _lock_file_exclusive(lock_fd)
         return _start_timer_locked(
             duration_seconds=duration_seconds,
             title=safe_title,
@@ -891,7 +1131,7 @@ def start_timer(
         )
     finally:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            _unlock_file(lock_fd)
         finally:
             os.close(lock_fd)
 
@@ -933,7 +1173,7 @@ def submit_pending_start(
 
     lock_fd = _open_no_follow(pending_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _lock_file_exclusive(lock_fd)
 
         entries = _load_seen_turns(seen_path)
         if any(item["key"] == dedupe_key for item in entries):
@@ -966,7 +1206,7 @@ def submit_pending_start(
         return {"ok": True, "status": "queued", "pending": pending_record}
     finally:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            _unlock_file(lock_fd)
         finally:
             os.close(lock_fd)
 
@@ -1011,12 +1251,12 @@ def consume_pending_start(
     )
     resolved_binary = binary_path if binary_path is not None else default_binary_path()
     app_bundle = None if (use_headless or binary_path is not None) else default_app_bundle_path()
-    if use_headless or binary_path is not None:
-        if not resolved_binary.is_file() or not os.access(resolved_binary, os.X_OK):
+    if use_headless or binary_path is not None or app_bundle is None:
+        if not _is_executable_binary(resolved_binary):
             return {
                 "ok": False,
                 "status": "binary_missing",
-                "error": f"Compiled binary missing at {resolved_binary}; run bash scripts/build.sh",
+                "error": _missing_binary_hint(resolved_binary),
                 "binary": str(resolved_binary),
             }
 
@@ -1027,7 +1267,7 @@ def consume_pending_start(
 
     p_fd = _open_no_follow(pending_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(p_fd, fcntl.LOCK_EX)
+        _lock_file_exclusive(p_fd)
 
         pending = _read_json_file(pending_path)
         if not isinstance(pending, dict):
@@ -1066,7 +1306,7 @@ def consume_pending_start(
         _safe_unlink(pending_path)
     finally:
         try:
-            fcntl.flock(p_fd, fcntl.LOCK_UN)
+            _unlock_file(p_fd)
         finally:
             os.close(p_fd)
 
@@ -1074,7 +1314,7 @@ def consume_pending_start(
     control_lock_path = resolved_runtime / "control.lock"
     c_fd = _open_no_follow(control_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(c_fd, fcntl.LOCK_EX)
+        _lock_file_exclusive(c_fd)
         return _start_timer_locked(
             duration_seconds=duration,
             title=title,
@@ -1087,7 +1327,7 @@ def consume_pending_start(
         )
     finally:
         try:
-            fcntl.flock(c_fd, fcntl.LOCK_UN)
+            _unlock_file(c_fd)
         finally:
             os.close(c_fd)
 
@@ -1113,7 +1353,7 @@ def discard_expired_pending(
 
     lock_fd = _open_no_follow(pending_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _lock_file_exclusive(lock_fd)
         pending = _read_json_file(pending_path)
         if not isinstance(pending, dict):
             return {"ok": True, "status": "no_pending"}
@@ -1127,7 +1367,7 @@ def discard_expired_pending(
         return {"ok": True, "status": "expired_discarded"}
     finally:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            _unlock_file(lock_fd)
         finally:
             os.close(lock_fd)
 
@@ -1146,7 +1386,7 @@ def cancel_timer(
 
     lock_fd = _open_no_follow(control_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _lock_file_exclusive(lock_fd)
 
         if not is_gui_lock_held(gui_lock_path):
             return {"ok": True, "status": "not_running"}
@@ -1177,7 +1417,7 @@ def cancel_timer(
         }
     finally:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            _unlock_file(lock_fd)
         finally:
             os.close(lock_fd)
 
@@ -1197,7 +1437,7 @@ def quit_timer(
 
     lock_fd = _open_no_follow(control_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _lock_file_exclusive(lock_fd)
 
         if not is_gui_lock_held(gui_lock_path):
             return {"ok": True, "status": "not_running"}
@@ -1226,7 +1466,7 @@ def quit_timer(
         }
     finally:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            _unlock_file(lock_fd)
         finally:
             os.close(lock_fd)
 
@@ -1260,7 +1500,7 @@ def query_status(runtime_dir: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Control the local macOS quiz-timer HUD.")
+    parser = argparse.ArgumentParser(description="Control the local quiz-timer floating HUD (macOS / Windows).")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--duration", type=int, help="Start/replace timer immediately with seconds (1..10800)")
     group.add_argument(

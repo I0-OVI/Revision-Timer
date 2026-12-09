@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"C:\\ABSOLUTE\\PATH\\TO\\timer\\hooks\\session_start.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"C:\\ABSOLUTE\\PATH\\TO\\timer\\hooks\\stop_quiz_timer.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

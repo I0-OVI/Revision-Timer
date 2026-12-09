@@ -1,0 +1,168 @@
+name: Windows x64 Build, Test & Artifact
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-package-windows:
+    name: Build, Non-Visual Tests & Package (win-x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10 LTS SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build, run C# core/single-instance tests, publish standalone win-x64 EXE, and package ZIP
+        shell: pwsh
+        run: |
+          .\scripts\build_windows.ps1 -Configuration Release -Runtime win-x64
+
+      - name: Run standalone EXE non-visual headless smoke checks (scheduling, single receiver/replacement, cancellation; does NOT prove visual HUD rendering)
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $exe = Join-Path $PWD "dist\win-x64\quiz-timer.exe"
+          $rdir = Join-Path $env:TEMP ("qt-ci-smoke-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $rdir | Out-Null
+
+          try {
+            # 1. Help & argument validation
+            & $exe --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "--help failed" }
+
+            $badDur = (& $exe --duration 0 --runtime-dir $rdir --headless) | ConvertFrom-Json
+            if ($LASTEXITCODE -eq 0 -or $badDur.ok -or $badDur.status -ne "invalid_duration") {
+              throw "Unexpected bad duration response: $($badDur | ConvertTo-Json -Compress)"
+            }
+            $badDelay = (& $exe --schedule 20 --delay 0 --runtime-dir $rdir --headless) | ConvertFrom-Json
+            if ($LASTEXITCODE -eq 0 -or $badDelay.ok -or $badDelay.status -ne "invalid_delay") {
+              throw "Unexpected bad delay response: $($badDelay | ConvertTo-Json -Compress)"
+            }
+
+            # 2. Cold status is not_running
+            $st0 = (& $exe --status --runtime-dir $rdir --headless) | ConvertFrom-Json
+            if (-not $st0.ok -or $st0.status -ne "not_running") { throw "Expected not_running initially" }
+
+            # 3. Scheduling lifecycle: fast return -> stays scheduled during delay -> transitions to running with full duration -> cancel
+            $sch1 = (& $exe --schedule 10 --delay 3 --title "CI Scheduled" --runtime-dir $rdir --headless) | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or -not $sch1.ok -or $sch1.status -ne "scheduled") {
+              throw "Schedule start failed: $($sch1 | ConvertTo-Json -Compress)"
+            }
+            $schedPid = $sch1.response.pid
+            $stWaiting = (& $exe --status --runtime-dir $rdir --headless) | ConvertFrom-Json
+            if ($stWaiting.status -ne "scheduled" -or $stWaiting.response.active -or $stWaiting.response.remaining_seconds -lt 9.9) {
+              throw "Expected scheduled with untouched full 10s duration, got $($stWaiting | ConvertTo-Json -Compress)"
+            }
+            $deadline = [DateTime]::UtcNow.AddSeconds(6)
+            do {
+              Start-Sleep -Milliseconds 100
+              $stRunning = (& $exe --status --runtime-dir $rdir --headless) | ConvertFrom-Json
+            } while ($stRunning.status -eq "scheduled" -and [DateTime]::UtcNow -lt $deadline)
+            if ($stRunning.status -ne "running" -or -not $stRunning.response.active -or $stRunning.response.pid -ne $schedPid -or $stRunning.response.remaining_seconds -lt 8.0) {
+              throw "Expected running full duration on same PID after delay, got $($stRunning | ConvertTo-Json -Compress)"
+            }
+            $can1 = (& $exe --cancel --runtime-dir $rdir --headless) | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or -not $can1.ok -or $can1.status -ne "canceled") { throw "Cancel after schedule failed" }
+            Start-Sleep -Milliseconds 300
+            $stAfterCan1 = (& $exe --status --runtime-dir $rdir --headless) | ConvertFrom-Json
+            if ($stAfterCan1.status -ne "not_running") { throw "Expected not_running after cancel, got $($stAfterCan1.status)" }
+
+            # 4. Single receiver (--listen) + replacements (active -> scheduled -> scheduled -> active) + pending schedule cancellation + --quit
+            $listenerProc = Start-Process -FilePath $exe -ArgumentList @("--listen", "--headless", "--runtime-dir", "`"$rdir`"") -WindowStyle Hidden -PassThru
+            try {
+              $ready = $false
+              for ($i = 0; $i -lt 50; $i++) {
+                $stL = (& $exe --status --runtime-dir $rdir --headless) | ConvertFrom-Json
+                if ($stL.status -eq "idle" -and $stL.response.pid -eq $listenerProc.Id) { $ready = $true; break }
+                Start-Sleep -Milliseconds 50
+              }
+              if (-not $ready) { throw "Listener receiver did not reach idle state" }
+
+              $r1 = (& $exe --duration 25 --title "Single Receiver 1" --runtime-dir $rdir --headless) | ConvertFrom-Json
+              if (-not $r1.ok -or $r1.response.pid -ne $listenerProc.Id) { throw "Expected listener PID reuse on start" }
+              $gen1 = $r1.response.generation
+
+              $r2 = (& $exe --schedule 20 --delay 5 --runtime-dir $rdir --headless) | ConvertFrom-Json
+              if (-not $r2.ok -or -not $r2.replaced -or $r2.response.pid -ne $listenerProc.Id -or $r2.response.generation -ne ($gen1 + 1)) {
+                throw "active -> scheduled replacement failed on single receiver"
+              }
+
+              $r3 = (& $exe --schedule 15 --delay 2 --runtime-dir $rdir --headless) | ConvertFrom-Json
+              if (-not $r3.ok -or -not $r3.replaced -or $r3.response.pid -ne $listenerProc.Id -or $r3.response.generation -ne ($gen1 + 2)) {
+                throw "scheduled -> scheduled replacement failed on single receiver"
+              }
+
+              $r4 = (& $exe --duration 30 --runtime-dir $rdir --headless) | ConvertFrom-Json
+              if (-not $r4.ok -or $r4.status -ne "replaced" -or $r4.response.pid -ne $listenerProc.Id -or $r4.response.generation -ne ($gen1 + 3)) {
+                throw "scheduled -> active replacement failed on single receiver"
+              }
+
+              # Schedule 1s delay, immediately cancel, and verify it stays idle past 1s!
+              $r5 = (& $exe --schedule 15 --delay 1 --runtime-dir $rdir --headless) | ConvertFrom-Json
+              if (-not $r5.ok) { throw "Pre-cancel schedule failed" }
+              $cPending = (& $exe --cancel --runtime-dir $rdir --headless) | ConvertFrom-Json
+              if (-not $cPending.ok -or $cPending.status -ne "canceled") { throw "Pending schedule cancel failed" }
+              Start-Sleep -Milliseconds 1400
+              $stStillIdle = (& $exe --status --runtime-dir $rdir --headless) | ConvertFrom-Json
+              if ($stStillIdle.status -ne "idle" -or $stStillIdle.response.pid -ne $listenerProc.Id) {
+                throw "Canceled schedule unexpectedly fired or exited listener: $($stStillIdle | ConvertTo-Json -Compress)"
+              }
+
+              $qRes = (& $exe --quit --runtime-dir $rdir --headless) | ConvertFrom-Json
+              if (-not $qRes.ok -or $qRes.status -ne "stopped") { throw "--quit failed: $($qRes | ConvertTo-Json -Compress)" }
+              Start-Sleep -Milliseconds 200
+              $stStopped = (& $exe --status --runtime-dir $rdir --headless) | ConvertFrom-Json
+              if ($stStopped.status -ne "not_running") { throw "Expected not_running after --quit, got $($stStopped.status)" }
+            }
+            finally {
+              if ($listenerProc -and -not $listenerProc.HasExited) {
+                Stop-Process -Id $listenerProc.Id -Force -ErrorAction SilentlyContinue
+              }
+            }
+
+            # 5. Short 1s timer auto-expires cleanly to not_running
+            $sShort = (& $exe --duration 1 --runtime-dir $rdir --headless) | ConvertFrom-Json
+            if (-not $sShort.ok) { throw "1s start failed" }
+            Start-Sleep -Milliseconds 1800
+            $stExp = (& $exe --status --runtime-dir $rdir --headless) | ConvertFrom-Json
+            if ($stExp.status -ne "not_running") { throw "Expected auto-expiry to not_running, got $($stExp.status)" }
+
+            Write-Host "Standalone win-x64 headless smoke checks PASSED (non-visual)."
+          }
+          finally {
+            & $exe --quit --runtime-dir $rdir --headless | Out-Null
+            Start-Sleep -Milliseconds 150
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $rdir
+          }
+
+      - name: Run Windows Python hook, MCP, and single-instance integration tests (non-visual headless)
+        shell: pwsh
+        env:
+          QUIZ_TIMER_BIN: ${{ github.workspace }}\dist\win-x64\quiz-timer.exe
+        run: |
+          python -m unittest tests/test_windows_python_integration.py -v
+
+      - name: Upload unsigned win-x64 ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quiz-timer-win-x64
+          path: dist/quiz-timer-win-x64.zip
+          if-no-files-found: error
+          retention-days: 14

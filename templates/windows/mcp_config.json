@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "quiz-timer": {
+      "command": "python",
+      "args": [
+        "C:\\ABSOLUTE\\PATH\\TO\\timer\\mcp\\quiz_timer_mcp.py"
+      ]
+    }
+  }
+}

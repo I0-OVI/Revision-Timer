@@ -1,10 +1,27 @@
-# Quiz Timer (Native macOS Floating Countdown Timer for Timed Practice)
+# Quiz Timer (Native macOS & Windows Floating Countdown Timer for Timed Practice)
 
-A zero-dependency native macOS floating countdown timer. **The default recommended workflow is a fixed-delay local command (no hooks, no Accessibility permissions, no screen reading)**: after preparing a complete set of short quiz questions, the AI calls `--schedule <seconds>` once right before outputting the final reply. The command immediately returns `scheduled`, while a single Swift instance waits silently in the background for a default of 10 seconds (explicit `--delay 5` or `1..60` seconds supported). When the delay elapses, a floating HUD automatically appears in the top-right corner of the active display and counts down from the **full original duration**, stopping and hiding automatically at `00:00` without stealing focus, showing a Dock icon, or auto-submitting answers.
+A native disposable always-on-top floating countdown HUD for **macOS** (Swift / AppKit) and **Windows 10/11 x64** (.NET 10 LTS WinForms, public test release). **The default local-CLI workflow requires no hooks, no Accessibility permissions, and no screen reading**: after preparing a complete set of short quiz questions, the AI calls `--schedule <seconds>` once right before outputting the final reply. The command immediately returns `scheduled`, while a single native instance waits silently in the background for an estimated fixed delay (default 10 seconds; explicit `--delay 5` or `1..60` seconds supported). When the delay elapses, a compact dark floating HUD appears near the top-right corner of the active display and counts down from the **full original duration**, stopping and hiding/closing automatically at `00:00` without stealing focus, showing a Dock/taskbar icon, or auto-submitting answers.
 
 ---
 
-## Primary Usage (No Hooks / No Accessibility Permissions)
+## Windows 10/11 x64 Quick Start (Public Test Build — No Python or .NET Required)
+
+1. Download the unsigned **`quiz-timer-win-x64`** artifact (`quiz-timer-win-x64.zip`) from the **Windows x64 Build, Test & Artifact** GitHub Actions workflow (`.github/workflows/windows-release-test.yml`).
+2. Extract it to a local folder (for example, `C:\Tools\quiz-timer`) and run a 20-second manual demo in PowerShell:
+
+```powershell
+Expand-Archive -Path "$env:USERPROFILE\Downloads\quiz-timer-win-x64.zip" -DestinationPath "C:\Tools\quiz-timer" -Force
+Set-Location "C:\Tools\quiz-timer"
+.\quiz-timer.exe --duration 20 --title "Timed Practice Demo"
+```
+
+Supported standalone commands: `--duration <1..10800>`, `--schedule <1..10800> [--delay <1..60>]`, `--status`, `--cancel`, `--quit`, `--listen`, and `--help`. Immediate `--duration` GUI starts fail truthfully (`hud_not_visible` / `hud_visibility_unconfirmed`) if HUD visibility cannot be confirmed; after a delayed `--schedule` start, wait past the delay and run `.\quiz-timer.exe --status` to confirm `status="running"` and `hud_visible=true`.
+
+For complete Windows tester steps, PowerShell verification, AI client setup (post-reply Stop hooks where supported, local stdio MCP `start_quiz_timer`, fixed-delay CLI estimate, and explicit manual fallback for clients such as Gemini/Antigravity on Windows), and realistic limitations, see [docs/WINDOWS.md](docs/WINDOWS.md).
+
+---
+
+## macOS Primary Usage (No Hooks / No Accessibility Permissions)
 
 ### 1. Build the Native Binaries (One-Time Setup)
 
@@ -76,14 +93,15 @@ bash scripts/run_tests.sh
   - Default preferred path: when local command execution is available, call `--schedule <seconds>` once and immediately output the complete questions (without answers)—no legacy markers, no follow-up queries, and no double triggering.
   - Plain-text or cloud-only hosts without local execution capabilities honestly instruct the user to use their system timer.
 - **Optional Compatibility Paths (manual opt-in only; all disabled by default)**:
-  - **Explicit Manual Local stdio MCP**: [mcp/quiz_timer_mcp.py](mcp/quiz_timer_mcp.py) and template [templates/mcp/mcp_config.json](templates/mcp/mcp_config.json) (prefers protocol `2025-11-25`, exposes `start_quiz_timer(duration_seconds)`, and is only called on the next turn after the user explicitly confirms `"start"` / `"开始"`).
-  - **Standalone Codex Stop Hook**: [hooks/session_start.py](hooks/session_start.py), [hooks/stop_quiz_timer.py](hooks/stop_quiz_timer.py), and templates [templates/hooks/hooks.json](templates/hooks/hooks.json), [templates/plugin/](templates/plugin/.codex-plugin/plugin.json).
-  - **Optional Antigravity Stop + macOS AX Observer**: [hooks/antigravity_stop_quiz_timer.py](hooks/antigravity_stop_quiz_timer.py), `bin/quiz-timer-observer`, and templates [templates/antigravity/](templates/antigravity/hooks.json) (if opting into this mode, manually grant Accessibility permission to `bin/quiz-timer-observer` and start `--watch` manually; never combine with `--schedule` to avoid double triggering).
+  - **Explicit Manual Local stdio MCP (macOS & Windows)**: [mcp/quiz_timer_mcp.py](mcp/quiz_timer_mcp.py) and templates [templates/mcp/mcp_config.json](templates/mcp/mcp_config.json) (macOS) / [templates/windows/mcp_config.json](templates/windows/mcp_config.json) (Windows) (prefers protocol `2025-11-25`, exposes `start_quiz_timer(duration_seconds)`, and is only called on the next turn after the user explicitly confirms `"start"` / `"开始"`).
+  - **Standalone Codex / Client Stop Hook (macOS & Windows)**: [hooks/session_start.py](hooks/session_start.py), [hooks/stop_quiz_timer.py](hooks/stop_quiz_timer.py), and templates [templates/hooks/hooks.json](templates/hooks/hooks.json), [templates/windows/hooks.json](templates/windows/hooks.json), [templates/plugin/](templates/plugin/.codex-plugin/plugin.json).
+  - **Optional Antigravity Stop + macOS AX Observer (macOS only)**: [hooks/antigravity_stop_quiz_timer.py](hooks/antigravity_stop_quiz_timer.py), `bin/quiz-timer-observer`, and templates [templates/antigravity/](templates/antigravity/hooks.json) (if opting into this mode on macOS, manually grant Accessibility permission to `bin/quiz-timer-observer` and start `--watch` manually; never combine with `--schedule` to avoid double triggering).
 
 ---
 
 ## Scope and Limitations
 
 - Does not modify global settings, write to `.agents`/`.codex` or `~/.gemini/`, install or trust active hooks, or transmit/log chat content.
-- Currently macOS-only (no Windows implementation and no global installer).
+- Supports macOS (native Swift / AppKit) and Windows 10/11 x64 public test builds (native .NET 10 LTS WinForms, unsigned GitHub Actions ZIP artifact; no global installer).
+- Windows CI runs non-visual C# unit tests and `--headless` CLI/Python smoke tests; visual HUD checks on a real Windows desktop remain a manual tester step (see [docs/WINDOWS.md](docs/WINDOWS.md)).
 - Countdown only—never auto-submits answers. If an active `gui.lock` holder stops responding, the controller reports `instance_unresponsive` and never guesses or kills PIDs.

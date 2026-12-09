@@ -31,8 +31,8 @@ MAX_LINE_BYTES = 1024 * 1024  # 1 MiB safety cap per JSON-RPC message
 START_QUIZ_TIMER_TOOL: Dict[str, Any] = {
     "name": "start_quiz_timer",
     "description": (
-        "Explicit manual entrypoint to start the local macOS floating countdown timer "
-        "(fixed title: Timed Practice). Call ONLY when the user explicitly confirms 'start'/'开始' "
+        "Explicit manual entrypoint to start the local floating countdown timer (macOS / Windows, "
+        "fixed title: Timed Practice). Call ONLY when the user explicitly confirms 'start'/'开始' "
         "after all quiz questions (without answers) are already visible. Do NOT call automatically "
         "during the quiz-issuing turn, and do NOT call if a post-response Stop adapter is already "
         "active. Only duration_seconds is required; optional request_id provides backward-compatible "
