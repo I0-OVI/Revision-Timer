@@ -1,0 +1,11 @@
+{
+  "quiz-timer": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 \"/ABSOLUTE/PATH/TO/timer/hooks/antigravity_stop_quiz_timer.py\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

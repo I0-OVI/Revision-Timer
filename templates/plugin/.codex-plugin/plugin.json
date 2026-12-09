@@ -1,0 +1,6 @@
+{
+  "name": "quiz-timer",
+  "version": "0.1.0",
+  "description": "Native macOS top-right floating countdown timer for timed practice (triggered via official SessionStart/Stop local lifecycle hooks; no client injection, no transcript reading, no auto-submit).",
+  "hooks": "./hooks/hooks.json"
+}
