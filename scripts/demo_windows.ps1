@@ -23,7 +23,7 @@ $Candidates = @(
 
 $ExePath = $Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $ExePath) {
-    Write-Error "quiz-timer.exe not found. Download and extract quiz-timer-win-x64.zip from GitHub Actions, or build locally with scripts\build_windows.ps1."
+    Write-Error "quiz-timer.exe not found. Download and extract quiz-timer-win-x64.zip from https://github.com/I0-OVI/Revision-Timer/releases or build locally with scripts\build_windows.ps1."
     exit 1
 }
 

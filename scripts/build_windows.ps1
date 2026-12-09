@@ -106,7 +106,8 @@ Useful Commands:
 
 Note on Unsigned Builds:
   This public test build is unsigned. Windows SmartScreen may show a warning on
-  first launch; verify the ZIP came from the repository's GitHub Actions run.
+  first launch. Download the ZIP from the repository's GitHub Releases page:
+  https://github.com/I0-OVI/Revision-Timer/releases
 "@
     Set-Content -Path (Join-Path $PackageDir "README-WINDOWS.txt") -Value $QuickReadme -Encoding UTF8
 

@@ -6,12 +6,10 @@ A native disposable always-on-top floating countdown HUD for **macOS** (Swift / 
 
 ## Windows 10/11 x64 Quick Start (Public Test Build — No Python or .NET Required)
 
-1. Download the unsigned **`quiz-timer-win-x64`** artifact (`quiz-timer-win-x64.zip`) from the **Windows x64 Build, Test & Artifact** GitHub Actions workflow (`.github/workflows/windows-release-test.yml`).
-2. Extract it to a local folder (for example, `C:\Tools\quiz-timer`) and run a 20-second manual demo in PowerShell:
+1. Download **`quiz-timer-win-x64.zip`** under **Assets** on [GitHub Releases](https://github.com/I0-OVI/Revision-Timer/releases).
+2. Extract the portable ZIP, open PowerShell in the folder containing `quiz-timer.exe`, and run the 20-second demo.
 
 ```powershell
-Expand-Archive -Path "$env:USERPROFILE\Downloads\quiz-timer-win-x64.zip" -DestinationPath "C:\Tools\quiz-timer" -Force
-Set-Location "C:\Tools\quiz-timer"
 .\quiz-timer.exe --duration 20 --title "Timed Practice Demo"
 ```
 
@@ -102,6 +100,6 @@ bash scripts/run_tests.sh
 ## Scope and Limitations
 
 - Does not modify global settings, write to `.agents`/`.codex` or `~/.gemini/`, install or trust active hooks, or transmit/log chat content.
-- Supports macOS (native Swift / AppKit) and Windows 10/11 x64 public test builds (native .NET 10 LTS WinForms, unsigned GitHub Actions ZIP artifact; no global installer).
+- Supports macOS (Swift / AppKit) and Windows 10/11 x64 (.NET 10 LTS WinForms, unsigned portable ZIP).
 - Windows CI runs non-visual C# unit tests and `--headless` CLI/Python smoke tests; visual HUD checks on a real Windows desktop remain a manual tester step (see [docs/WINDOWS.md](docs/WINDOWS.md)).
 - Countdown only—never auto-submits answers. If an active `gui.lock` holder stops responding, the controller reports `instance_unresponsive` and never guesses or kills PIDs.

@@ -11,15 +11,15 @@ A native, disposable, always-on-top dark floating countdown HUD for Windows 10 a
 
 ## Quick Start for Windows Testers (No Python or .NET Required)
 
-### 1. Download and Extract the GitHub Actions Artifact
+### 1. Download and Extract the Release ZIP
 
-1. Open the repository on GitHub and go to **Actions** -> **Windows x64 Build, Test & Artifact** (`.github/workflows/windows-release-test.yml`).
-2. Open the latest green workflow run and download the **Artifacts** bundle named **`quiz-timer-win-x64`** (contains `quiz-timer-win-x64.zip`).
-3. Extract `quiz-timer-win-x64.zip` to a local folder, for example `C:\Tools\quiz-timer`:
+1. Open [GitHub Releases](https://github.com/I0-OVI/Revision-Timer/releases) and download **`quiz-timer-win-x64.zip`** from **Assets**.
+2. Extract the ZIP to a folder you can write to. The following PowerShell commands use your Downloads folder.
 
 ```powershell
-Expand-Archive -Path "$env:USERPROFILE\Downloads\quiz-timer-win-x64.zip" -DestinationPath "C:\Tools\quiz-timer" -Force
-Set-Location "C:\Tools\quiz-timer"
+$timerFolder = "$env:USERPROFILE\Downloads\quiz-timer-win-x64"
+Expand-Archive -Path "$env:USERPROFILE\Downloads\quiz-timer-win-x64.zip" -DestinationPath $timerFolder
+Set-Location $timerFolder
 ```
 
 Contents of the extracted folder:
@@ -35,15 +35,15 @@ Get-FileHash -Algorithm SHA256 .\quiz-timer.exe
 Get-Content .\SHA256SUMS.txt
 ```
 
-> **Unsigned build note**: Because this public test build is unsigned, Windows Defender SmartScreen may display an "Unknown publisher" warning on first run. If you downloaded the ZIP directly from this repository's GitHub Actions run, you can unblock the extracted executable locally with:
+> **Unsigned build note**: Windows Defender SmartScreen may display an "Unknown publisher" warning on first run. If you downloaded the ZIP from this repository's Releases page and verified the checksum, you can unblock the extracted executable from its folder.
 >
 > ```powershell
-> Unblock-File -Path "C:\Tools\quiz-timer\quiz-timer.exe"
+> Unblock-File -Path .\quiz-timer.exe
 > ```
 
 ### 2. Run the 20-Second Manual Visual Demo
 
-Open PowerShell in `C:\Tools\quiz-timer` and run either command:
+Open PowerShell in the folder containing `quiz-timer.exe` and run either command.
 
 ```powershell
 .\quiz-timer.exe --duration 20 --title "Timed Practice Demo"
@@ -196,7 +196,7 @@ python -m unittest tests\test_windows_python_integration.py -v
 
 ## Realistic Limitations (Public Test Release)
 
-- **Unsigned binary**: GitHub Actions produces an unsigned `win-x64` ZIP artifact for testing; SmartScreen warnings are expected until code signing is added.
+- **Unsigned binary**: The published Windows ZIP contains an unsigned executable. SmartScreen may display a warning until code signing is added.
 - **CI does not prove visual HUD rendering**: GitHub Actions runs non-visual C# unit tests and `--headless` CLI/Python smoke tests only. Visual rendering (rounded card, orange ring, DPI scaling, top-right placement, and no-focus-steal clicks) must be verified manually on a real Windows 10/11 desktop.
 - **No Windows global screen / UI Automation scanning**: Unlike the optional macOS Accessibility observer, Windows does not scan other applications' windows. Where a client has no verified Windows Stop hook (including Gemini/Antigravity on Windows), use explicit MCP confirmation, the documented `--schedule` fixed-delay estimate, or manual CLI start.
 - **Interactive desktop required for GUI mode**: Running non-headless `quiz-timer.exe` inside a non-interactive Session 0 service or headless SSH session explicitly returns `window_server_unavailable` (`ok: false`) instead of pretending a HUD is visible.
